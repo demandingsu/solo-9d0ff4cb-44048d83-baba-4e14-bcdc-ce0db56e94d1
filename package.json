@@ -7,8 +7,9 @@
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",
-    "check": "node --check server/index.js && node --check server/scheduler.js && node --check server/util.js && node --check public/app.js",
-    "e2e": "node test/e2e-check.mjs"
+    "check": "node --check server/index.js && node --check server/scheduler.js && node --check server/util.js && node --check server/bmp.js && node --check server/sheets.js && node --check server/multipart.js && node --check server/samples.js && node --check public/app.js",
+    "e2e": "node test/e2e-check.mjs",
+    "check:memory": "node test/memory-check.mjs"
   },
   "engines": {
     "node": ">=18"

@@ -152,11 +152,16 @@ class Scheduler {
       e.status = 409;
       throw e;
     }
+    const boxNosRaw = opts.boxNosRaw && opts.boxNosRaw.length ? [...opts.boxNosRaw] : [...boxNos];
     const order = {
       id,
       seq,
       kind,
       boxNos: [...boxNos],
+      boxNosRaw, // 去重前的盒号（联排底图按此切图；去重由集成分步完成）
+      sheetId: opts.sheetId || null,
+      sliceIndices: opts.sliceIndices ? [...opts.sliceIndices] : null,
+      sheetMeta: opts.sheetMeta || null,
       status: STATUS.QUEUED,
       source: opts.source || 'manual',
       sample: !!opts.sample,
@@ -165,7 +170,7 @@ class Scheduler {
       finishedAt: null,
       stationId: null,
       dispatchSeq: null,
-      labels: [], // {seq, boxNo, stationId, startedAt, completedAt, workMs}
+      labels: [], // {seq, boxNo, stationId, startedAt, completedAt, workMs, sliceIndex, height, sheetId}
       activeWorkMs: 0, // 有效制签累计（不含暂停）
       printMs: null, // 完成后定稿
       pausedAt: null,
@@ -174,14 +179,63 @@ class Scheduler {
       cancelReason: null,
     };
     this.orders.set(id, order);
+    if (opts.sliceIndices) order.sliceIndices = [...opts.sliceIndices];
     this.addEvent(
       'submit',
       kind === 'single'
         ? `收到单张补打请求：盒号 ${boxNos[0]}（订单 ${id}）`
-        : `收到整批补打请求：${boxNos.length} 个盒号（${boxNos[0]} … ${boxNos[boxNos.length - 1]}，订单 ${id}）`,
-      { orderId: id, data: { kind, boxCount: boxNos.length } },
+        : `收到整批补打请求：${boxNos.length} 个盒号（${boxNos[0]} … ${boxNos[boxNos.length - 1]}，订单 ${id}）` +
+          (boxNosRaw.length !== boxNos.length ? `｜去重前 ${boxNosRaw.length} 个，重复盒号只保留首次` : ''),
+      { orderId: id, data: { kind, boxCount: boxNos.length, rawBoxCount: boxNosRaw.length, sheetId: order.sheetId } },
     );
     this.pump();
+    return order;
+  }
+
+  /**
+   * 由联排底图切片建单：盒号取去重前列表，重复盒号只保留首次及其对应切片。
+   * @param {string[]} boxesRaw 去重前的盒号（与切片自上而下对应）
+   * @param {{id:string, sliceHeight:number, width:number, height:number}} sheet
+   * @param {{source?:string, filename?:string}} opts
+   */
+  createSheetOrder(boxesRaw, sheet, opts = {}) {
+    if (!Array.isArray(boxesRaw) || boxesRaw.length === 0) {
+      const e = new Error('盒号列表不能为空');
+      e.status = 400;
+      throw e;
+    }
+    const boxes = [];
+    const sliceIndices = [];
+    const seen = new Set();
+    boxesRaw.forEach((box, index) => {
+      if (seen.has(box)) return; // 同重号只留首次盒号及对应切片
+      seen.add(box);
+      boxes.push(box);
+      sliceIndices.push(index);
+    });
+    const kind = boxes.length === 1 ? 'single' : 'batch';
+    const order = this.createOrder(boxes, kind, {
+      source: opts.source || 'sheet-upload',
+      boxNosRaw: boxesRaw,
+      sheetId: sheet.id,
+      sliceIndices,
+      sheetMeta: {
+        id: sheet.id,
+        filename: opts.filename || null,
+        width: sheet.width,
+        height: sheet.height,
+        sliceHeight: sheet.sliceHeight,
+        slices: sheet.slices,
+        sliceIndices,
+      },
+    });
+    const dupes = boxesRaw.length - boxes.length;
+    this.addEvent(
+      'sheet',
+      `底图 ${sheet.id} 已入队（订单 ${order.id}）：${sheet.width}×${sheet.height}，单签高 ${sheet.sliceHeight}px，共 ${sheet.slices} 张切片` +
+        (dupes > 0 ? `；${dupes} 个重复盒号只保留首次及对应切片` : ''),
+      { orderId: order.id, data: { sheetId: sheet.id, boxes: boxes.length, rawBoxes: boxesRaw.length } },
+    );
     return order;
   }
 
@@ -390,14 +444,23 @@ class Scheduler {
         const index = station.labelIndex;
         const boxNo = o.boxNos[index];
         const workMs = Math.min(station.labelWorkMs, station.labelDurationMs + TICK_MS);
-        o.labels.push({
+        const label = {
           seq: index + 1,
           boxNo,
           stationId: station.id,
           startedAt: station.labelStartedAt,
           completedAt: now,
           workMs: Math.round(workMs),
-        });
+        };
+        if (o.sheetId) {
+          // 联排底图单：记录本盒号对应的切片（自上而下第 sliceIndex 张）
+          label.sheetId = o.sheetId;
+          label.sliceIndex = (o.sliceIndices && o.sliceIndices[index] !== undefined)
+            ? o.sliceIndices[index]
+            : index;
+          label.height = o.sheetMeta ? o.sheetMeta.sliceHeight : null;
+        }
+        o.labels.push(label);
         this.addEvent('label', `工位 ${station.id} 出签：${boxNo}（订单 ${o.id}，${o.labels.length}/${o.boxNos.length}）`, {
           orderId: o.id,
           stationId: station.id,
@@ -632,6 +695,18 @@ class Scheduler {
     const pausedMs = o.pausedMs + (o.status === STATUS.PAUSED && o.pausedAt ? now - o.pausedAt : 0);
     const endTs = o.finishedAt || (o.status === STATUS.CANCELLED ? (o.pausedAt || now) : null);
     const totalMs = (endTs || now) - o.createdAt;
+    const boxNosRaw = o.boxNosRaw || o.boxNos;
+    const finishedEmitted = o.labels.length > 0;
+    const sheetDownload = o.sheetId
+      ? {
+          available: finishedEmitted && [STATUS.PRINTING, STATUS.PAUSED, STATUS.CANCELLED, STATUS.DONE].includes(o.status),
+          emitted: o.labels.length,
+          url: `/api/orders/${encodeURIComponent(o.id)}/sheet.bmp`,
+          reason: finishedEmitted
+            ? null
+            : '底图单尚未出签：出完首张后才能下载，暂不提供下载',
+        }
+      : null;
 
     return {
       id: o.id,
@@ -640,6 +715,11 @@ class Scheduler {
       kindLabel: o.kind === 'single' ? '单张' : '批单',
       boxNos: o.boxNos,
       boxCount: o.boxNos.length,
+      boxNosRaw,
+      boxCountRaw: boxNosRaw.length,
+      hasSheet: !!o.sheetId,
+      sheet: o.sheetMeta,
+      sheetDownload,
       status: o.status,
       statusLabel: statusText(o.status),
       source: o.source,

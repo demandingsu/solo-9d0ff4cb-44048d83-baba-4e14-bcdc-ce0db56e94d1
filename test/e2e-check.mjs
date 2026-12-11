@@ -2,11 +2,13 @@
 // 运行：node test/e2e-check.mjs   （或 npm run e2e）
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
 import path from 'node:path';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = 18080;
 const BASE = `http://127.0.0.1:${PORT}`;
+const DATA_DIR = path.join(ROOT, '.e2e-data');
 
 let passed = 0;
 let failed = 0;
@@ -73,9 +75,10 @@ function assertOrderIntegrity(d, id, expectedBoxes) {
 
 async function main() {
   console.log('▶ 启动服务（PORT=%d）…', PORT);
+  fs.rmSync(DATA_DIR, { recursive: true, force: true });
   const server = spawn(process.execPath, [path.join(ROOT, 'server', 'index.js')], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(PORT) },
+    env: { ...process.env, PORT: String(PORT), DATA_DIR },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let serverLog = '';
@@ -262,6 +265,164 @@ async function main() {
     const canceled = cancelRes.json.state.orders.find((o) => o.id === cancelTarget.id);
     ok(canceled.status === 'cancelled', '订单状态=已取消');
 
+    // 场景 E：联排底图 —— 校验、入队、切片出签与拼图下载
+    console.log('\n— 场景 E：联排底图（1 位未压缩 BMP）入队与下载 —');
+    await api('/api/reset', { method: 'POST' });
+    await api('/api/config', { method: 'POST', body: { mode: 'fifo', labelMs: 60 } });
+    const sampleList = await api('/api/samples');
+    ok(sampleList.status === 200 && sampleList.json.samples.length >= 10, '本地样例清单包含完好、损坏与 96 MiB 样图');
+
+    const sampleBytes = async (id) => {
+      const res = await fetch(`${BASE}/api/samples/${id}/file`);
+      if (!res.ok) throw new Error(`样例 ${id} 下载失败 HTTP ${res.status}`);
+      return Buffer.from(await res.arrayBuffer());
+    };
+    const uploadSheet = async (bytes, boxes, sliceHeight, endpoint = '/api/sheets') => {
+      const fd = new FormData();
+      fd.set('boxes', boxes);
+      fd.set('sliceHeight', String(sliceHeight));
+      fd.set('file', new Blob([bytes], { type: 'image/bmp' }), 'sheet.bmp');
+      const res = await fetch(`${BASE}${endpoint}`, { method: 'POST', body: fd });
+      const json = await res.json().catch(() => null);
+      return { status: res.status, json };
+    };
+    const readBmp = (buf) => {
+      const width = buf.readInt32LE(18);
+      const rawHeight = buf.readInt32LE(22);
+      const offBits = buf.readUInt32LE(10);
+      const stride = Math.ceil(width / 32) * 4;
+      const absHeight = Math.abs(rawHeight);
+      const bottomUp = rawHeight > 0;
+      const data = buf.subarray(offBits, offBits + stride * absHeight);
+      const blackIndex = (() => {
+        const lum = (c) => 0.299 * (c & 255) + 0.587 * ((c >> 8) & 255) + 0.114 * ((c >> 16) & 255);
+        return lum(buf.readUInt32LE(54)) <= lum(buf.readUInt32LE(58)) ? 0 : 1;
+      })();
+      const black = (x, topY) => {
+        const fileRow = bottomUp ? absHeight - 1 - topY : topY;
+        const bit = (data[fileRow * stride + (x >> 3)] >> (7 - (x & 7))) & 1;
+        return bit === blackIndex;
+      };
+      return { width, rawHeight, absHeight, bottomUp, bitCount: buf.readUInt16LE(28), compression: buf.readUInt32LE(30), black };
+    };
+
+    // 完好的正高度样本：13px 宽，8 张单签（含行尾填充位）
+    const okBasic = await sampleBytes('ok-basic');
+    const validBasic = await uploadSheet(okBasic, 'L-01~L-08', 8, '/api/sheets/validate');
+    ok(validBasic.status === 200 && validBasic.json.report.slices === 8, '完好联排图校验通过（仅校验不入队）');
+    const uploaded = await uploadSheet(okBasic, 'L-01~L-08', 8);
+    ok(uploaded.status === 201 && uploaded.json.order.boxCount === 8, '完好联排图入队成功');
+    const sheetOrderId = uploaded.json.order.id;
+    const beforeFirst = await fetch(`${BASE}/api/orders/${sheetOrderId}/sheet.bmp`);
+    const beforeFirstJson = await beforeFirst.json().catch(() => null);
+    ok(beforeFirst.status === 409 && /尚未出签/.test(beforeFirstJson.error), '底图单未出签时不提供下载（409）');
+
+    const sheetDone = await waitForState((st) => st.orders.find((o) => o.id === sheetOrderId)?.status === 'done', 15000, '联排底图单出齐');
+    const sheetOrder = sheetDone.orders.find((o) => o.id === sheetOrderId);
+    ok(sheetOrder.labels.length === 8 && sheetOrder.labels.every((l, i) => l.sliceIndex === i),
+      '底图单按切片顺序出齐 8 张（sliceIndex 0..7）');
+    ok(sheetOrder.sheetDownload.available === true, '出签后快照标记可下载');
+
+    const dl = await fetch(`${BASE}/api/orders/${sheetOrderId}/sheet.bmp`);
+    const dlBuf = Buffer.from(await dl.arrayBuffer());
+    const srcImg = readBmp(okBasic);
+    const outImg = readBmp(dlBuf);
+    ok(dl.status === 200 && outImg.bitCount === 1 && outImg.compression === 0, '下载为 1 位未压缩 BMP');
+    ok(outImg.width === srcImg.width && outImg.absHeight === 64, '下载保持同宽并按出签顺序拼出 8 张（13×64）');
+    let mismatch = 0;
+    for (let k = 0; k < 8; k += 1) {
+      for (let y = 0; y < 8; y += 1) {
+        for (let x = 0; x < srcImg.width; x += 1) {
+          if (srcImg.black(x, k * 8 + y) !== outImg.black(x, k * 8 + y)) mismatch += 1;
+        }
+      }
+    }
+    ok(mismatch === 0, '逐像素保持黑白图案（正高度·黑白调色板）', `mismatch=${mismatch}`);
+
+    // 负高度 + 白黑调色板 + 任意像素宽
+    const okNeg = await sampleBytes('ok-neg');
+    const negUpload = await uploadSheet(okNeg, 'N-01~N-06', 10);
+    ok(negUpload.status === 201, '负高度、白黑调色板的联排图可入队');
+    const negId = negUpload.json.order.id;
+    await waitForState((st) => st.orders.find((o) => o.id === negId)?.status === 'done', 15000, '负高度底图单出齐');
+    const negDl = await fetch(`${BASE}/api/orders/${negId}/sheet.bmp`);
+    const negOut = readBmp(Buffer.from(await negDl.arrayBuffer()));
+    const negSrc = readBmp(okNeg);
+    let negMismatch = 0;
+    for (let k = 0; k < 6; k += 1) {
+      for (let y = 0; y < 10; y += 1) {
+        for (let x = 0; x < negSrc.width; x += 1) {
+          if (negSrc.black(x, k * 10 + y) !== negOut.black(x, k * 10 + y)) negMismatch += 1;
+        }
+      }
+    }
+    ok(negMismatch === 0 && negOut.bottomUp, '负高度图按自上而下展开并转为正高度输出，图案一致', `mismatch=${negMismatch}`);
+
+    // 同重号：只保留首次盒号及对应切片
+    const dupUpload = await uploadSheet(okBasic, 'D-01, D-02, D-01, D-03, D-04, D-05, D-06, D-07', 8);
+    const dupOrder = dupUpload.json.order;
+    ok(dupUpload.status === 201 && dupOrder.boxNos.join(',') === 'D-01,D-02,D-03,D-04,D-05,D-06,D-07', '同重号只保留首次盒号');
+    ok(dupOrder.sheet.sliceIndices.join(',') === '0,1,3,4,5,6,7', '重复盒号对应切片被剔除', dupOrder.sheet.sliceIndices.join(','));
+
+    // 各类损坏图：报明原因且不入队，原进程与在制工位照常运行
+    const damageCases = [
+      ['bad-magic', 'MAGIC'], ['bad-bitcount', 'BITCOUNT'], ['bad-compress', 'COMPRESSION'],
+      ['bad-offset', 'OFFSET'], ['bad-width', 'WIDTH'], ['bad-truncated', 'TRUNCATED'], ['bad-geometry', 'GEOMETRY'],
+    ];
+    const pidBefore = (await api('/api/health')).json.pid;
+    const ordersBefore = (await api('/api/state')).json.state.orders.length;
+    for (const [id, code] of damageCases) {
+      const bytes = await sampleBytes(id);
+      const result = await uploadSheet(bytes, id === 'bad-geometry' ? 'G-1,G-2,G-3' : 'K-01~K-08', 8);
+      ok(result.status === 400 && result.json.code === code && result.json.error,
+        `损坏样例 ${id} 报明原因（${code}）`, JSON.stringify(result.json));
+    }
+    const ordersAfter = (await api('/api/state')).json.state.orders.length;
+    const healthAfter = (await api('/api/health')).json;
+    ok(ordersAfter === ordersBefore, '损坏样例全部被拒绝，未进入队列');
+    ok(healthAfter.pid === pidBefore && healthAfter.stationCount === 2, '拒绝损坏图后原进程与两个工位照常运行');
+
+    // 下载途中继续出签、取消或清空队列不影响当次输出
+    await api('/api/reset', { method: 'POST' });
+    await api('/api/config', { method: 'POST', body: { mode: 'fifo', labelMs: 400 } });
+    const liveUpload = await uploadSheet(okBasic, 'S-01~S-08', 8);
+    const liveId = liveUpload.json.order.id;
+    const liveFirst = await waitForState((st) => st.orders.find((o) => o.id === liveId)?.labels.length >= 2, 8000, '底图单出到第 2 张');
+    const labelsAtStart = liveFirst.orders.find((o) => o.id === liveId).labels.length;
+    const chunks = [];
+    const downloadDone = new Promise((resolve, reject) => {
+      import('node:http').then((http) => {
+        http.get(`${BASE}/api/orders/${liveId}/sheet.bmp`, (res) => {
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', resolve);
+          res.on('error', reject);
+        }).on('error', reject);
+      });
+    });
+    await sleep(150);
+    await api(`/api/orders/${liveId}/cancel`, { method: 'POST' });
+    await api('/api/reset', { method: 'POST' });
+    await downloadDone;
+    const liveOut = readBmp(Buffer.concat(chunks));
+    ok(liveOut.absHeight === labelsAtStart * 8,
+      `下载快照固定为开始下载时已完成的 ${labelsAtStart} 张（取消/清空不影响）`, `height=${liveOut.absHeight}`);
+    let liveMismatch = 0;
+    for (let k = 0; k < labelsAtStart; k += 1) {
+      for (let y = 0; y < 8; y += 1) {
+        for (let x = 0; x < srcImg.width; x += 1) {
+          if (srcImg.black(x, k * 8 + y) !== liveOut.black(x, k * 8 + y)) liveMismatch += 1;
+        }
+      }
+    }
+    ok(liveMismatch === 0, '下载途中取消/清空后，当次输出逐像素仍正确');
+
+    // 96 MiB 联排图：本地样例可上传入队（单次上传/下载的 RSS 由 check-memory 脚本核验）
+    const largeBytes = await sampleBytes('large-96mib');
+    ok(largeBytes.length >= 100663296 && largeBytes.length < 100663296 + 1024,
+      '96 MiB 联排样例可按原始字节下载', `bytes=${largeBytes.length}`);
+    const largeValidate = await uploadSheet(largeBytes, Array.from({ length: 384 }, (_, i) => `H-${String(i + 1).padStart(3, '0')}`).join(','), 512, '/api/sheets/validate');
+    ok(largeValidate.status === 200 && largeValidate.json.report.slices === 384, '96 MiB 联排样例校验通过');
+
     console.log(`\n════════ 结果：${passed} 通过 / ${failed} 失败 ════════`);
     if (failed > 0) {
       console.error('\n--- 服务日志末尾 ---\n' + serverLog.slice(-2000));
@@ -276,6 +437,7 @@ async function main() {
     server.kill('SIGTERM');
     await sleep(300);
     if (!server.killed) server.kill('SIGKILL');
+    fs.rmSync(DATA_DIR, { recursive: true, force: true });
   }
 }
 

@@ -11,6 +11,9 @@ services:
     environment:
       - PORT=8080
       - TZ=Asia/Shanghai
+      - DATA_DIR=/app/data
+    volumes:
+      - box-label-data:/app/data
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 5s
@@ -22,3 +25,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  box-label-data:

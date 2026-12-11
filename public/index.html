@@ -139,6 +139,47 @@
       </article>
     </section>
 
+    <!-- 联排底图 -->
+    <section class="card sheet-card" id="sheetCard">
+      <div class="card-head">
+        <h2>④ 联排盒签底图入队与下载</h2>
+        <span class="card-hint">1 位未压缩 BMP · 按单签高度自上而下切片</span>
+      </div>
+      <div class="sheet-grid">
+        <form id="sheetForm" class="sheet-form">
+          <label class="field-label" for="sheetBoxes">盒号（去重前；支持逗号 / 空格 / 换行 / 区间）</label>
+          <textarea id="sheetBoxes" rows="3" placeholder="例如：A-101, A-102, A-103&#10;或区间：A-101~A-108（顺序与底图自上而下逐张对应）"></textarea>
+          <div class="batch-meta">
+            <span id="sheetPreview" class="preview-count">未解析到盒号</span>
+            <span class="muted">同重号只保留首次盒号及对应切片</span>
+          </div>
+          <div class="sheet-row">
+            <label class="field-label" for="sheetHeight">单签高度（px）</label>
+            <input id="sheetHeight" type="number" min="1" step="1" value="64" />
+            <label class="field-label" for="sheetFile">联排图</label>
+            <input id="sheetFile" type="file" accept=".bmp,image/bmp" />
+          </div>
+          <div class="input-row sheet-actions">
+            <button type="submit" class="btn btn-primary" id="sheetSubmitBtn">上传并入队</button>
+            <button type="button" class="btn btn-ghost" id="sheetValidateBtn">仅校验（不入队）</button>
+          </div>
+          <p class="field-tip">
+            只接受 1 位未压缩 BMP；支持正/负高度、任意像素宽、黑白或白黑调色板。
+            魔数错误、非 1 位、压缩位图、偏移或尺寸越界、总高不符、数据流截断都会被拒绝并说明原因，不会入队。
+          </p>
+          <div class="sheet-report hidden" id="sheetReport"></div>
+        </form>
+
+        <div class="sheet-samples">
+          <div class="samples-head">
+            <h3>本地样例</h3>
+            <span class="muted">完好 · 各类损坏 · 96 MiB 联排图</span>
+          </div>
+          <div class="sample-list" id="sampleList"><p class="muted">正在加载样例…</p></div>
+        </div>
+      </div>
+    </section>
+
     <!-- 诊断结论 -->
     <section class="diagnosis" id="diagnosis" aria-live="polite"></section>
 

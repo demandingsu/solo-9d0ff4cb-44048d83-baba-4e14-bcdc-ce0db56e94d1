@@ -79,14 +79,17 @@ function esc(s) {
   ));
 }
 
-/* 与服务端一致的盒号解析（仅用于提交前实时计数） */
-function parseBoxPreview(text) {
+/* 与服务端一致的盒号解析（仅用于提交前实时计数）；dedupe=false 时保留重复盒号 */
+function parseBoxPreview(text, dedupe = true) {
   const tokens = String(text || '').split(/[\s,，;；、|]+/).filter(Boolean);
   const boxes = [];
   const seen = new Set();
   const add = (b) => {
     const n = String(b).trim().replace(/\s+/g, ' ');
-    if (n && !seen.has(n)) { seen.add(n); boxes.push(n); }
+    if (!n) return;
+    if (dedupe && seen.has(n)) return;
+    seen.add(n);
+    boxes.push(n);
   };
   const endpoint = (t) => { const m = /^(.*?)(\d+)$/.exec(t); return m ? { p: m[1], n: Number(m[2]), w: m[2].length } : null; };
   const expand = (token) => {
@@ -306,6 +309,10 @@ function renderOrders(d) {
     const boxPreview = o.boxNos.length > 4
       ? `${o.boxNos.slice(0, 4).join('  ')}  … +${o.boxNos.length - 4}`
       : o.boxNos.join('  ');
+    const sheetTag = o.hasSheet ? '<span class="sheet-flag" title="由联排底图切片出签">底图</span>' : '';
+    const dlTag = o.sheetDownload && o.sheetDownload.available
+      ? `<a class="btn btn-download btn-sm" href="${esc(o.sheetDownload.url)}" download title="下载已出盒签的 1 位未压缩 BMP（共 ${o.sheetDownload.emitted} 张）">底图</a>`
+      : '';
     // 制签/暂停中把当前盒签的完成度并入进度条，避免单张订单进度长时间停在 0
     const curProg = o.progress.currentLabel ? o.progress.currentLabel.progress || 0 : 0;
     const barRatio = (o.status === 'printing' || o.status === 'paused') && o.progress.currentLabel
@@ -319,6 +326,7 @@ function renderOrders(d) {
               <span class="order-id">${esc(o.id)}</span>
               <span class="kind-tag ${o.kind === 'single' ? 'kind-single' : 'kind-batch'}">${o.kindLabel}</span>
               ${o.sample ? '<span class="sample-flag">样例</span>' : ''}
+              ${sheetTag}
               ${overtake ? '<span class="overtake-flag" title="该单派单早于更早到达的订单">越序派单</span>' : ''}
               ${overTaken ? '<span class="overtake-flag" style="background:var(--warn-soft);color:var(--warn);border-color:#f3ddbd" title="该单先到却被后到的单张越过">被越过</span>' : ''}
             </div>
@@ -349,6 +357,7 @@ function renderOrders(d) {
           ${o.actions.pause ? `<button class="btn btn-pause btn-sm" data-action="pause" data-id="${esc(o.id)}">${ICONS.pause}暂停</button>` : ''}
           ${o.actions.resume ? `<button class="btn btn-resume btn-sm" data-action="resume" data-id="${esc(o.id)}">${ICONS.play}恢复</button>` : ''}
           ${o.actions.cancel ? `<button class="btn btn-danger-ghost btn-sm" data-action="cancel" data-id="${esc(o.id)}">取消</button>` : ''}
+          ${dlTag}
           <button class="btn btn-ghost btn-sm" data-action="expand" data-id="${esc(o.id)}">${expanded ? '收起' : '盒签'}</button>
         </td>
       </tr>
@@ -360,19 +369,21 @@ function renderDetail(o) {
   const emitted = new Map(o.labels.map((l) => [l.boxNo, l]));
   const chips = o.boxNos.map((box, i) => {
     const l = emitted.get(box);
+    const slice = o.hasSheet && o.sheet && o.sheet.sliceIndices ? o.sheet.sliceIndices[i] : null;
+    const sliceTag = slice !== null ? `<span class="chip-slice">切片 #${slice + 1}</span>` : '';
     if (l) {
       return `<span class="label-chip emitted" title="工位${l.stationId} · ${fmtClock(l.startedAt)}→${fmtClock(l.completedAt)} · 有效 ${fmtDur(l.workMs)}">
-        <span class="chip-seq">#${i + 1}</span>✓ ${esc(box)}<span class="chip-st">工${l.stationId}</span></span>`;
+        <span class="chip-seq">#${i + 1}</span>✓ ${esc(box)}<span class="chip-st">工${l.stationId}</span>${sliceTag}</span>`;
     }
     if (o.status === 'printing' && o.progress.currentLabel && o.progress.currentLabel.boxNo === box) {
       return `<span class="label-chip current">
-        <span class="chip-seq">#${i + 1}</span>制签中 ${esc(box)} · ${(o.progress.currentLabel.progress * 100).toFixed(0)}%</span>`;
+        <span class="chip-seq">#${i + 1}</span>制签中 ${esc(box)} · ${(o.progress.currentLabel.progress * 100).toFixed(0)}%${sliceTag}</span>`;
     }
     if (o.status === 'paused' && o.progress.currentLabel && o.progress.currentLabel.boxNo === box) {
       return `<span class="label-chip current" style="border-color:#ddcffb;background:var(--pause-soft);color:var(--pause)">
-        <span class="chip-seq">#${i + 1}</span>暂停于 ${esc(box)} · ${(o.progress.currentLabel.progress * 100).toFixed(0)}%</span>`;
+        <span class="chip-seq">#${i + 1}</span>暂停于 ${esc(box)} · ${(o.progress.currentLabel.progress * 100).toFixed(0)}%${sliceTag}</span>`;
     }
-    return `<span class="label-chip pending"><span class="chip-seq">#${i + 1}</span>${esc(box)}</span>`;
+    return `<span class="label-chip pending"><span class="chip-seq">#${i + 1}</span>${esc(box)}${sliceTag}</span>`;
   }).join('');
 
   const stateExplain = {
@@ -382,6 +393,8 @@ function renderDetail(o) {
     done: '该单已按提交的原始盒号顺序全部出齐，每个盒号恰好一张。',
     cancelled: '该单已取消，已出盒签记录保留。',
   }[o.status];
+
+  const sheetPanel = renderSheetPanel(o);
 
   return `
     <div class="detail-grid">
@@ -393,14 +406,38 @@ function renderDetail(o) {
       <div class="detail-item"><div class="k">全单跨度</div><div class="v">${fmtDur(o.totalMs)}</div></div>
     </div>
     <div class="timeline-meta">${ICONS.info}${stateExplain}</div>
-    <div class="label-timeline" style="margin-top:8px">${chips}</div>`;
+    <div class="label-timeline" style="margin-top:8px">${chips}</div>
+    ${sheetPanel}`;
+}
+
+/* 联排底图单：下载入口。未出签时不给下载；出完首张后制签中/暂停/取消/完成均可下载。 */
+function renderSheetPanel(o) {
+  if (!o.hasSheet) return '';
+  const s = o.sheet || {};
+  const dl = o.sheetDownload || { available: false, emitted: 0, reason: '底图单尚未出签' };
+  const btn = dl.available
+    ? `<a class="btn btn-accent btn-sm" href="${esc(dl.url)}" download>下载已出 ${dl.emitted} 张盒签 BMP</a>`
+    : `<button class="btn btn-ghost btn-sm" disabled title="${esc(dl.reason || '')}">暂不提供下载</button>`;
+  return `
+    <div class="sheet-panel">
+      <div class="sheet-panel-meta">
+        <b>联排底图</b>
+        <span class="mono">${esc(s.id)}</span>
+        <span>${s.width}×${s.height}px · 单签高 ${s.sliceHeight}px · 共 ${s.slices} 张切片</span>
+        <span>已出 ${o.labels.length} 张（去重前 ${o.boxCountRaw} 个盒号 → 保留 ${o.boxCount} 个）</span>
+      </div>
+      <div class="sheet-panel-actions">
+        ${btn}
+        <span class="muted">按出签顺序自上而下拼接，同宽 1 位未压缩 BMP；下载途中继续出签/取消/清空不影响当次输出。</span>
+      </div>
+    </div>`;
 }
 
 /* --------------------------------------------------------------- 渲染：事件流 */
 
 const EVENT_LABEL = {
   submit: '提交', dispatch: '派单', label: '出签', pause: '暂停', resume: '恢复',
-  done: '完成', config: '策略', sample: '样例', cancel: '取消', reset: '重置', error: '异常',
+  done: '完成', config: '策略', sample: '样例', cancel: '取消', reset: '重置', error: '异常', sheet: '底图',
 };
 function renderEvents(d) {
   $('#eventStream').innerHTML = d.events.slice(0, 120).map((ev) => `
@@ -501,6 +538,176 @@ function initBatchForm() {
   });
 }
 
+/* --------------------------------------------------------------- 联排底图 */
+
+const sampleCache = { data: null };
+
+function renderSheetReport(ok, title, lines) {
+  const box = $('#sheetReport');
+  box.classList.remove('hidden');
+  box.classList.toggle('fail', !ok);
+  box.innerHTML = `<h4>${ok ? '✓' : '✕'} ${esc(title)}</h4>` +
+    (lines && lines.length ? `<ul>${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : '');
+}
+
+function updateSheetPreview() {
+  const boxes = parseBoxPreview($('#sheetBoxes').value, false);
+  const uniq = new Set(boxes);
+  $('#sheetPreview').textContent = boxes.length
+    ? `解析到 ${boxes.length} 个盒号（去重前）；重复 ${boxes.length - uniq.size} 个将只保留首次`
+    : '未解析到盒号';
+}
+
+async function submitSheetForm(validateOnly) {
+  const fileInput = $('#sheetFile');
+  const file = fileInput.files && fileInput.files[0];
+  if (!file) return toast('请选择联排图文件', 'err');
+  const boxes = $('#sheetBoxes').value.trim();
+  if (!boxes) return toast('请填写盒号', 'err');
+  const sliceHeight = Number($('#sheetHeight').value);
+  if (!Number.isInteger(sliceHeight) || sliceHeight < 1) return toast('单签高度需为正整数', 'err');
+
+  const btn = validateOnly ? $('#sheetValidateBtn') : $('#sheetSubmitBtn');
+  const other = validateOnly ? $('#sheetSubmitBtn') : $('#sheetValidateBtn');
+  btn.disabled = true;
+  other.disabled = true;
+  const t0 = performance.now();
+  try {
+    const fd = new FormData();
+    fd.set('boxes', boxes);
+    fd.set('sliceHeight', String(sliceHeight));
+    fd.set('file', file, file.name);
+    const res = await fetch(validateOnly ? '/api/sheets/validate' : '/api/sheets', { method: 'POST', body: fd });
+    let payload = null;
+    try { payload = await res.json(); } catch { /* ignore */ }
+    const ms = Math.round(performance.now() - t0);
+    if (!res.ok || !payload || payload.ok === false) {
+      const msg = (payload && payload.error) || `上传失败（HTTP ${res.status}）`;
+      renderSheetReport(false, '底图被拒绝，未入队', [msg]);
+      toast(msg, 'err', 6000);
+      return;
+    }
+    const r = payload.report;
+    const lines = [
+      `尺寸 ${r.geometry.width}×${r.geometry.absHeight}px（${r.geometry.heightOrder}，行跨度 ${r.geometry.rowStride} 字节）`,
+      `单签高 ${r.sliceHeight}px → ${r.slices} 张切片；去重前 ${r.boxesRaw} 个盒号，保留 ${r.boxesKept} 个（重复 ${r.duplicates}）`,
+      `1 位未压缩；${r.geometry.paletteOrder}；文件 ${(r.fileBytes / 1024).toFixed(1)} KiB；耗时 ${ms}ms`,
+    ];
+    if (validateOnly) {
+      renderSheetReport(true, '校验通过（仅校验，未入队）', lines);
+      toast('底图校验通过，未入队', 'ok');
+    } else {
+      lines.push(`订单 ${payload.order.id}（${payload.order.kindLabel}）已入队`);
+      renderSheetReport(true, '校验通过并入队', lines);
+      toast(`底图已入队：${payload.order.id}，${payload.order.boxCount} 个盒号`, 'ok', 4500);
+      $('#sheetBoxes').value = '';
+      fileInput.value = '';
+      updateSheetPreview();
+      await refresh();
+    }
+  } catch (err) {
+    renderSheetReport(false, '上传异常', [err.message]);
+    toast(err.message, 'err', 6000);
+  } finally {
+    btn.disabled = false;
+    other.disabled = false;
+  }
+}
+
+async function loadSampleList() {
+  const wrap = $('#sampleList');
+  try {
+    const r = await api('/api/samples');
+    sampleCache.data = r.samples;
+    wrap.innerHTML = r.samples.map((s) => {
+      const expect = s.expect.ok ? '<span class="sample-expect ok">应通过</span>'
+        : `<span class="sample-expect bad">应拒绝</span>`;
+      return `
+        <div class="sample-item ${s.expect.ok ? 'good' : 'bad'}">
+          <div class="sample-main">
+            <div class="sample-name">${esc(s.name)} ${expect}${s.large ? '<span class="sample-large">96 MiB</span>' : ''}</div>
+            <div class="sample-desc">${esc(s.description)}</div>
+          </div>
+          <div class="sample-actions">
+            <button type="button" class="btn btn-ghost btn-sm" data-sample="${esc(s.id)}" data-act="fill">填入</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-sample="${esc(s.id)}" data-act="upload" title="${s.large ? '直接从服务端载入并上传（96 MiB）' : '下载样例后上传到入队口'}">${s.expect.ok ? '上传入队' : '验证拒绝'}</button>
+          </div>
+        </div>`;
+    }).join('');
+  } catch (err) {
+    wrap.innerHTML = `<p class="muted">样例加载失败：${esc(err.message)}</p>`;
+  }
+}
+
+async function sampleBlob(id) {
+  const res = await fetch(`/api/samples/${encodeURIComponent(id)}/file`);
+  if (!res.ok) throw new Error(`下载样例失败（HTTP ${res.status}）`);
+  return res.blob();
+}
+
+async function uploadSample(sample) {
+  // 大图直接从服务端载入，避免浏览器内存中再复制一份
+  const btn = $(`.sample-actions button[data-sample="${sample.id}"][data-act="upload"]`);
+  if (btn) { btn.disabled = true; btn.textContent = '上传中…'; }
+  const t0 = performance.now();
+  try {
+    const blob = await sampleBlob(sample.id);
+    const fd = new FormData();
+    fd.set('boxes', sample.boxes.join(','));
+    fd.set('sliceHeight', String(sample.sliceHeight));
+    fd.set('file', blob, `${sample.id}.bmp`);
+    const res = await fetch('/api/sheets', { method: 'POST', body: fd });
+    let payload = null;
+    try { payload = await res.json(); } catch { /* ignore */ }
+    const ms = Math.round(performance.now() - t0);
+    if (!res.ok || (payload && payload.ok === false)) {
+      const msg = (payload && payload.error) || `HTTP ${res.status}`;
+      renderSheetReport(false, `样例 ${sample.name} 被拒绝（符合预期：${sample.expect.code || ''}）`, [msg]);
+      toast(sample.expect.ok ? `样例意外被拒绝：${msg}` : `样例按预期被拒绝：${msg.split('；')[0]}`, sample.expect.ok ? 'err' : 'ok', 6000);
+      return;
+    }
+    renderSheetReport(true, `样例 ${sample.name} 已入队`, [
+      `尺寸 ${payload.report.geometry.width}×${payload.report.geometry.absHeight}px，${payload.report.slices} 张切片`,
+      `订单 ${payload.order.id}，${payload.order.boxCount} 个盒号`,
+      `上传 ${(payload.report.fileBytes / 1048576).toFixed(2)} MiB，耗时 ${ms}ms`,
+    ]);
+    toast(`样例已入队：${payload.order.id}`, 'ok', 4500);
+    $('#sheetBoxes').value = sample.boxes.join(', ');
+    $('#sheetHeight').value = sample.sliceHeight;
+    updateSheetPreview();
+    await refresh();
+  } catch (err) {
+    toast(err.message, 'err', 6000);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = sample.expect.ok ? '上传入队' : '验证拒绝'; }
+  }
+}
+
+function initSheetSection() {
+  updateSheetPreview();
+  $('#sheetBoxes').addEventListener('input', updateSheetPreview);
+  $('#sheetForm').addEventListener('submit', (e) => { e.preventDefault(); submitSheetForm(false); });
+  $('#sheetValidateBtn').addEventListener('click', () => submitSheetForm(true));
+  $('#sampleList').addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-sample]');
+    if (!btn) return;
+    const sample = (sampleCache.data || []).find((s) => s.id === btn.dataset.sample);
+    if (!sample) return;
+    if (btn.dataset.act === 'fill') {
+      $('#sheetBoxes').value = sample.boxes.join(', ');
+      $('#sheetHeight').value = sample.sliceHeight;
+      updateSheetPreview();
+      $('#sheetFile').value = '';
+      renderSheetReport(true, `已填入样例盒号与单签高度：${sample.name}`, [
+        '请选择对应的本地样例 BMP 后点击「上传并入队」；也可直接点样例行的「上传入队」。',
+      ]);
+      return;
+    }
+    uploadSample(sample);
+  });
+  loadSampleList();
+}
+
 /* --------------------------------------------------------------- 策略 / 参数 */
 
 async function setMode(mode) {
@@ -562,6 +769,8 @@ function initScenarioButtons() {
   $('#hideDone').addEventListener('change', (e) => { state.hideDone = e.target.checked; renderOrders(state.data); });
 
   $('#ordersBody').addEventListener('click', async (e) => {
+    // 下载链接按浏览器原生行为处理，不触发行展开
+    if (e.target.closest('a[download]')) return;
     const btn = e.target.closest('button[data-action]');
     if (btn) {
       const id = btn.dataset.id;
@@ -828,6 +1037,7 @@ function init() {
   initModeSwitch();
   initSpeed();
   initScenarioButtons();
+  initSheetSection();
   $('#runDemoBtn').addEventListener('click', runGuidedDemo);
   $('#footerUrl').textContent = `http://${location.host || 'localhost:8080'}`;
   refresh();

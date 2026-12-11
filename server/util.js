@@ -87,10 +87,12 @@ function expandRange(token) {
 }
 
 /**
- * 把任意提交载荷中的盒号输入解析为去重后的盒号数组（保持首次出现顺序）。
+ * 把任意提交载荷中的盒号输入解析为盒号数组（保持输入顺序）。
  * 支持：数组、逗号/顿号/分号/空白/换行分隔的文本、区间表达式。
+ * opts.dedupe === false 时保留重复盒号（联排底图按“去重前的各盒号”切图时需要）。
  */
-function parseBoxInput(input) {
+function parseBoxInput(input, opts = {}) {
+  const dedupe = opts.dedupe !== false;
   const rawTokens = [];
   const pushValue = (v) => {
     if (v === null || v === undefined) return;
@@ -114,7 +116,7 @@ function parseBoxInput(input) {
     if (norm.length > MAX_BOX_LEN) {
       throw new BoxParseError(`盒号 “${norm.slice(0, 32)}…” 超过 ${MAX_BOX_LEN} 个字符`);
     }
-    if (seen.has(norm)) return; // 同一单内盒号只保留一次
+    if (dedupe && seen.has(norm)) return; // 同一单内盒号只保留一次
     seen.add(norm);
     boxes.push(norm);
   };

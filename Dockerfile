@@ -9,7 +9,12 @@ COPY public ./public
 
 ENV NODE_ENV=production \
     PORT=8080 \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    DATA_DIR=/app/data
+
+# 运行时数据（本地样例与已入队底图）；声明为卷避免容器重建时丢失已入队底图
+RUN mkdir -p /app/data
+VOLUME ["/app/data"]
 
 EXPOSE 8080
 

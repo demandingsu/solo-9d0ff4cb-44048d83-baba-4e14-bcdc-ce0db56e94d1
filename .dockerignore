@@ -3,4 +3,7 @@
 node_modules
 npm-debug.log
 test
+data
+.e2e-data
+.memcheck-data
 .DS_Store

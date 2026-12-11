@@ -4,3 +4,6 @@ npm-debug.log*
 *.log
 .env
 .env.local
+data/
+.e2e-data/
+.memcheck-data/
